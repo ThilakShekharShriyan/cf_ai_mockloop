@@ -104,6 +104,62 @@ type GradeParams = {
 
 // ---------------------------------------------------------------- helpers
 
+/**
+ * Llama 3.3's SSE chunks carry each token twice: in `response` and in
+ * `choices[0].delta.content`. workers-ai-provider 3.3.x emits both, so the
+ * streamed text comes out doubled ("WelcomeWelcome to the to the…").
+ * This wraps the AI binding and drops the duplicate before the provider
+ * sees it.
+ */
+function dedupeStreamingAi(ai: Ai): Ai {
+  const run = async (...args: Parameters<Ai["run"]>) => {
+    const out = await (ai.run as (...a: unknown[]) => Promise<unknown>)(
+      ...args
+    );
+    if (!(out instanceof ReadableStream)) return out;
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    let buffer = "";
+    const fixLine = (line: string) => {
+      if (!line.startsWith("data:")) return line;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") return line;
+      try {
+        const chunk = JSON.parse(payload);
+        const delta = chunk?.choices?.[0]?.delta;
+        if (chunk?.response && delta?.content) {
+          delete delta.content;
+          return `data: ${JSON.stringify(chunk)}`;
+        }
+      } catch {
+        /* pass through anything we can't parse */
+      }
+      return line;
+    };
+    return out.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(bytes, controller) {
+          buffer += decoder.decode(bytes, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const l of lines)
+            controller.enqueue(encoder.encode(`${fixLine(l)}\n`));
+        },
+        flush(controller) {
+          if (buffer) controller.enqueue(encoder.encode(fixLine(buffer)));
+        }
+      })
+    );
+  };
+  return new Proxy(ai, {
+    get(target, prop, receiver) {
+      if (prop === "run") return run;
+      const v = Reflect.get(target, prop, receiver);
+      return typeof v === "function" ? v.bind(target) : v;
+    }
+  });
+}
+
 function today() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -226,7 +282,9 @@ How to interview:
   }
 
   async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
-    const workersai = createWorkersAI({ binding: this.env.AI });
+    const workersai = createWorkersAI({
+      binding: dedupeStreamingAi(this.env.AI)
+    });
     // Keep the prompt inside Llama 3.3's context window on long sessions.
     const recent = this.messages.slice(-40);
     const result = streamText({
