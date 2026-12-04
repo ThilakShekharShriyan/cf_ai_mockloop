@@ -3,16 +3,26 @@ import type { ReactNode } from "react";
 import { useAgent } from "agents/react";
 import { useAgentChat } from "@cloudflare/ai-chat/react";
 import type { UIMessage } from "ai";
-import type {
-  Focus,
-  GithubRepo,
-  InterviewAgent,
-  InterviewState,
-  QuestionFeedback,
-  RubricKey,
-  Scorecard,
-  SessionRecord
-} from "./server";
+import type { InterviewAgent } from "./server";
+import {
+  FOCUS_OPTIONS,
+  KICKOFF,
+  KICKOFF_WITH_QUESTION,
+  MAX_PROJECTS,
+  MAX_RECORDING_SECONDS,
+  PRACTICE_PREFIX,
+  RECORDING_BITRATE,
+  TARGET_QUESTIONS,
+  focusLabel,
+  isControlMessage,
+  scoreTier,
+  type GithubRepo,
+  type InterviewState,
+  type QuestionFeedback,
+  type RubricKey,
+  type Scorecard,
+  type SessionRecord
+} from "./shared";
 
 // ---------------------------------------------------------------- helpers
 
@@ -33,16 +43,6 @@ function textOf(m: UIMessage) {
     .trim();
 }
 
-const KICKOFF = "Hi, I'm ready. Let's begin.";
-const TARGET_QUESTIONS = 6;
-
-const FOCUS: { id: Focus; label: string; hint: string }[] = [
-  { id: "mixed", label: "Mixed", hint: "Projects, behavioral and design" },
-  { id: "projects", label: "Projects", hint: "Deep-dives into your repos" },
-  { id: "behavioral", label: "Behavioral", hint: "STAR stories" },
-  { id: "system-design", label: "System design", hint: "Scale and trade-offs" }
-];
-
 const RUBRIC_LABELS: Record<RubricKey, [string, string]> = {
   clarity: ["Clarity", "Easy to follow, no rambling"],
   technicalDepth: ["Technical depth", "Mechanisms, not buzzwords"],
@@ -51,20 +51,18 @@ const RUBRIC_LABELS: Record<RubricKey, [string, string]> = {
   ownership: ["Ownership", "What you decided and did"]
 };
 
-function scoreColor(score: number) {
-  return score >= 7.5
-    ? "text-emerald-600"
-    : score >= 5
-      ? "text-amber-600"
-      : "text-rose-600";
-}
-function scoreBg(score: number) {
-  return score >= 7.5
-    ? "bg-emerald-500"
-    : score >= 5
-      ? "bg-amber-400"
-      : "bg-rose-500";
-}
+const TIER_TEXT = {
+  strong: "text-emerald-700",
+  ok: "text-amber-700",
+  weak: "text-rose-700"
+} as const;
+const TIER_BG = {
+  strong: "bg-emerald-500",
+  ok: "bg-amber-400",
+  weak: "bg-rose-500"
+} as const;
+const scoreColor = (score: number) => TIER_TEXT[scoreTier(score)];
+const scoreBg = (score: number) => TIER_BG[scoreTier(score)];
 
 function topicLabel(t: string) {
   return t.startsWith("project:")
@@ -177,10 +175,10 @@ async function browserReadme(url: string): Promise<string | undefined> {
 const card = "rounded-2xl border border-stone-200/80 bg-white shadow-sm";
 const btn =
   "inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-40";
-const btnPrimary = `${btn} bg-orange-500 text-white hover:bg-orange-600 shadow-sm`;
-const btnGhost = `${btn} border border-stone-300 bg-white text-stone-700 hover:bg-stone-50`;
+const btnPrimary = `${btn} bg-orange-600 text-white hover:bg-orange-700 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 focus-visible:ring-offset-2`;
+const btnGhost = `${btn} border border-stone-300 bg-white text-stone-700 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500`;
 const input =
-  "w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-sm outline-none transition focus:border-orange-400 focus:ring-2 focus:ring-orange-100";
+  "w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-sm outline-none transition focus:border-orange-500 focus:ring-2 focus:ring-orange-300";
 const label =
   "mb-1 block text-[11px] font-semibold uppercase tracking-wide text-stone-500";
 
@@ -210,8 +208,13 @@ function Card({
 
 // ---------------------------------------------------------------- voice
 
-type MicState = "idle" | "recording" | "transcribing";
+type MicState = "idle" | "starting" | "recording" | "transcribing";
 
+/**
+ * Push-to-talk recorder: records with MediaRecorder, then posts the audio to
+ * /api/stt. `discard()` drops any recording or transcript still in flight
+ * (used when the session ends), so it can't leak into the next session.
+ */
 function useRecorder(onText: (t: string) => void) {
   const [mic, setMic] = useState<MicState>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -219,6 +222,9 @@ function useRecorder(onText: (t: string) => void) {
   const [level, setLevel] = useState(0);
   const rec = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
+  const busy = useRef(false); // a start() is in progress or recording
+  const wantStop = useRef(false); // released before the mic was ready
+  const generation = useRef(0);
   const timers = useRef<{ tick?: number; raf?: number; ctx?: AudioContext }>(
     {}
   );
@@ -231,18 +237,41 @@ function useRecorder(onText: (t: string) => void) {
     setLevel(0);
   };
 
+  const stop = useCallback(() => {
+    if (rec.current?.state === "recording") rec.current.stop();
+    else if (busy.current) wantStop.current = true;
+  }, []);
+
   const start = useCallback(async () => {
+    if (busy.current) return;
+    busy.current = true;
+    wantStop.current = false;
     setError(null);
+    setMic("starting");
+    const gen = generation.current;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const r = new MediaRecorder(stream);
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (wantStop.current || gen !== generation.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        busy.current = false;
+        setMic("idle");
+        return;
+      }
+      const media = stream;
+      const r = new MediaRecorder(media, {
+        audioBitsPerSecond: RECORDING_BITRATE
+      });
       chunks.current = [];
       r.ondataavailable = (e) => {
         if (e.data.size) chunks.current.push(e.data);
       };
       r.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
+        media.getTracks().forEach((t) => t.stop());
         cleanup();
+        rec.current = null;
+        busy.current = false;
+        if (gen !== generation.current) return setMic("idle");
         const blob = new Blob(chunks.current, { type: r.mimeType });
         setMic("transcribing");
         try {
@@ -251,60 +280,98 @@ function useRecorder(onText: (t: string) => void) {
             headers: { "content-type": r.mimeType || "audio/webm" },
             body: blob
           });
-          const data = (await res.json()) as { text?: string; error?: string };
-          if (!res.ok) throw new Error(data.error || `STT ${res.status}`);
+          const data = (await res.json().catch(() => ({}))) as {
+            text?: string;
+            error?: string;
+          };
+          if (!res.ok)
+            throw new Error(
+              data.error || `Transcription failed (${res.status}).`
+            );
+          if (gen !== generation.current) return;
           if (data.text) onText(data.text);
           else setError("Didn't catch that. Try again, a little closer.");
         } catch (e) {
-          setError(String((e as Error).message ?? e));
+          if (gen === generation.current)
+            setError(String((e as Error).message ?? e));
         } finally {
           setMic("idle");
         }
       };
 
-      // Live input level, so you can see the mic is hearing you.
+      // Live input level, so you can see the mic is hearing you
+      // (updated ~12 times a second, not every frame).
       const ctx = new AudioContext();
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
-      ctx.createMediaStreamSource(stream).connect(analyser);
+      ctx.createMediaStreamSource(media).connect(analyser);
       const buf = new Uint8Array(analyser.frequencyBinCount);
-      const loop = () => {
-        analyser.getByteTimeDomainData(buf);
-        let peak = 0;
-        for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
-        setLevel(Math.min(1, peak / 64));
+      let lastPaint = 0;
+      const loop = (t: number) => {
+        if (t - lastPaint > 80) {
+          lastPaint = t;
+          analyser.getByteTimeDomainData(buf);
+          let peak = 0;
+          for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+          setLevel(Math.min(1, peak / 64));
+        }
         timers.current.raf = requestAnimationFrame(loop);
       };
       timers.current.ctx = ctx;
-      loop();
+      timers.current.raf = requestAnimationFrame(loop);
       setSeconds(0);
-      timers.current.tick = window.setInterval(
-        () => setSeconds((s) => s + 1),
-        1000
-      );
+      let elapsed = 0;
+      timers.current.tick = window.setInterval(() => {
+        elapsed += 1;
+        setSeconds(elapsed);
+        // Keep each upload well under the server's size limit.
+        if (elapsed >= MAX_RECORDING_SECONDS && r.state === "recording")
+          r.stop();
+      }, 1000);
 
       r.start();
       rec.current = r;
       setMic("recording");
     } catch {
+      stream?.getTracks().forEach((t) => t.stop());
       cleanup();
+      busy.current = false;
+      setMic("idle");
       setError("Microphone blocked. Allow mic access, or type your answer.");
     }
   }, [onText]);
 
-  const stop = useCallback(() => {
+  /** Stop and throw away whatever is being recorded or transcribed. */
+  const discard = useCallback(() => {
+    generation.current += 1;
+    wantStop.current = true;
     if (rec.current?.state === "recording") rec.current.stop();
+    setError(null);
   }, []);
 
-  return { mic, start, stop, error, seconds, level };
+  return { mic, start, stop, discard, error, seconds, level };
 }
 
+/**
+ * Speaks the interviewer's replies: ElevenLabs via /api/tts, or the browser's
+ * own voice when that is unavailable. `cancel()` also stops a reply whose
+ * audio is still being fetched, so it never plays over a recording.
+ */
 function useSpeaker(userId: string) {
   const audio = useRef<HTMLAudioElement | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  const generation = useRef(0);
   const [speaking, setSpeaking] = useState(false);
 
   const cancel = useCallback(() => {
-    audio.current?.pause();
+    generation.current += 1;
+    pending.current?.abort();
+    pending.current = null;
+    if (audio.current) {
+      audio.current.pause();
+      URL.revokeObjectURL(audio.current.src);
+      audio.current = null;
+    }
     window.speechSynthesis?.cancel();
     setSpeaking(false);
   }, []);
@@ -313,15 +380,21 @@ function useSpeaker(userId: string) {
     async (text: string) => {
       cancel();
       if (!text) return;
+      const gen = generation.current;
+      const ctrl = new AbortController();
+      pending.current = ctrl;
       setSpeaking(true);
       try {
         const res = await fetch("/api/tts", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text, user: userId })
+          body: JSON.stringify({ text, user: userId }),
+          signal: ctrl.signal
         });
         if (!res.ok) throw new Error("fallback");
-        const url = URL.createObjectURL(await res.blob());
+        const blob = await res.blob();
+        if (gen !== generation.current) return;
+        const url = URL.createObjectURL(blob);
         const a = new Audio(url);
         audio.current = a;
         a.onended = () => {
@@ -330,12 +403,15 @@ function useSpeaker(userId: string) {
         };
         await a.play();
       } catch {
+        if (gen !== generation.current) return; // cancelled
         // No ElevenLabs key, budget used, or autoplay blocked: browser voice.
         if (!window.speechSynthesis) return setSpeaking(false);
         const u = new SpeechSynthesisUtterance(text);
         u.onend = () => setSpeaking(false);
         u.onerror = () => setSpeaking(false);
         window.speechSynthesis.speak(u);
+      } finally {
+        if (pending.current === ctrl) pending.current = null;
       }
     },
     [userId, cancel]
@@ -408,29 +484,34 @@ export default function App() {
     wasBusy.current = busy;
   }, [busy, messages, voiceOn, speak]);
 
-  // Space bar = hold to talk (when not typing in a field).
+  // One rule for both the mic button and the Space key.
   const { mic, start, stop } = recorder;
+  const canRecord = connected && messages.length > 0 && !busy && mic === "idle";
+
+  // Space bar = hold to talk (when not typing in a field).
   useEffect(() => {
     if (view !== "interview") return;
     const typing = (e: KeyboardEvent) =>
       (e.target as HTMLElement)?.closest("input,textarea,select,button");
     const down = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !e.repeat && !typing(e) && mic === "idle") {
-        e.preventDefault();
-        cancel();
-        start();
-      }
+      if (e.code !== "Space" || e.repeat || typing(e)) return;
+      e.preventDefault();
+      if (!canRecord) return;
+      cancel();
+      start();
     };
     const up = (e: KeyboardEvent) => {
       if (e.code === "Space" && !typing(e)) stop();
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    window.addEventListener("blur", stop); // key released outside the tab
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", stop);
     };
-  }, [view, mic, start, stop, cancel]);
+  }, [view, canRecord, start, stop, cancel]);
 
   const run: Run = async (fn) => {
     setToast(null);
@@ -443,15 +524,16 @@ export default function App() {
     }
   };
 
-  // The kickoff message is not an answer.
-  const answers = Math.max(
-    0,
-    messages.filter((m) => m.role === "user").length - 1
-  );
+  // "I'm ready" and "ask me X next" are not answers (same rule as the server).
+  const answers = messages.filter(
+    (m) => m.role === "user" && !isControlMessage(textOf(m))
+  ).length;
+  const grading = state?.grading?.status === "running";
 
   const endAndGrade = () =>
     run(async () => {
       cancel();
+      recorder.discard();
       await agent.stub.endSession();
       clearHistory();
       setOpenSession(null);
@@ -462,8 +544,8 @@ export default function App() {
     setView("interview");
     send(
       messages.length
-        ? `Ask me this question next: ${q}`
-        : `Hi, I'm ready. Let's begin with this question: ${q}`
+        ? `${PRACTICE_PREFIX}${q}`
+        : `${KICKOFF_WITH_QUESTION}${q}`
     );
   };
 
@@ -490,7 +572,7 @@ export default function App() {
               </h1>
               <p className="text-xs text-stone-500">
                 {state
-                  ? `${state.targetRole} · ${FOCUS.find((f) => f.id === state.focus)?.label} interview`
+                  ? `${state.targetRole} · ${focusLabel(state.focus)} interview`
                   : "Voice mock interviews that remember your weak spots"}
               </p>
             </div>
@@ -553,6 +635,7 @@ export default function App() {
       {toast && (
         <div
           aria-live="polite"
+          data-testid="toast"
           className={`mx-auto mt-4 flex max-w-[1400px] items-center justify-between rounded-xl px-4 py-2.5 text-sm ${
             toast.kind === "error"
               ? "bg-rose-50 text-rose-800 ring-1 ring-rose-200"
@@ -598,6 +681,7 @@ export default function App() {
             ).map(([id, name]) => (
               <button
                 key={id}
+                aria-current={view === id ? "page" : undefined}
                 onClick={() => {
                   setView(id);
                   if (id === "report") setOpenSession(null);
@@ -628,8 +712,11 @@ export default function App() {
               speaking={speaking}
               cancelVoice={cancel}
               send={send}
+              canRecord={canRecord}
+              grading={grading}
               onDiscard={() => {
                 cancel();
+                recorder.discard();
                 clearHistory();
               }}
               onEnd={endAndGrade}
@@ -715,6 +802,8 @@ function InterviewPanel(props: {
   busy: boolean;
   answers: number;
   recorder: ReturnType<typeof useRecorder>;
+  canRecord: boolean;
+  grading: boolean;
   speaking: boolean;
   cancelVoice: () => void;
   send: (t: string) => void;
@@ -729,6 +818,8 @@ function InterviewPanel(props: {
     busy,
     answers,
     recorder,
+    canRecord,
+    grading,
     speaking,
     cancelVoice,
     send,
@@ -772,15 +863,21 @@ function InterviewPanel(props: {
         <div className="flex gap-2">
           <button
             className={btnGhost}
-            disabled={!messages.length || busy}
+            disabled={!messages.length || busy || mic !== "idle"}
             onClick={onDiscard}
           >
             Discard
           </button>
           <button
             className={btnPrimary}
-            disabled={answers < 2 || busy}
-            title={answers < 2 ? "Answer at least 2 questions first" : ""}
+            disabled={answers < 2 || busy || grading || mic !== "idle"}
+            title={
+              answers < 2
+                ? "Answer at least 2 questions first"
+                : grading
+                  ? "Still grading your last session"
+                  : ""
+            }
             onClick={onEnd}
           >
             End &amp; get feedback
@@ -788,7 +885,12 @@ function InterviewPanel(props: {
         </div>
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5">
+      <div
+        className="flex-1 space-y-4 overflow-y-auto px-5 py-5"
+        role="log"
+        aria-live="polite"
+        aria-label="Interview transcript"
+      >
         {!messages.length && (
           <StartScreen
             state={state}
@@ -806,7 +908,7 @@ function InterviewPanel(props: {
                   AI
                 </div>
                 <div className="max-w-[85%]">
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-stone-400">
+                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-stone-500">
                     Interviewer · Q{qNum}
                   </div>
                   <div className="rounded-2xl rounded-tl-sm bg-stone-100 px-4 py-2.5 text-[15px] leading-relaxed text-stone-900">
@@ -819,10 +921,10 @@ function InterviewPanel(props: {
           return (
             <div key={m.id} className="flex justify-end" data-role="candidate">
               <div className="max-w-[80%]">
-                <div className="mb-1 text-right text-[11px] font-semibold uppercase tracking-wide text-stone-400">
+                <div className="mb-1 text-right text-[11px] font-semibold uppercase tracking-wide text-stone-500">
                   You
                 </div>
-                <div className="rounded-2xl rounded-tr-sm bg-orange-500 px-4 py-2.5 text-[15px] leading-relaxed text-white">
+                <div className="rounded-2xl rounded-tr-sm bg-orange-600 px-4 py-2.5 text-[15px] leading-relaxed text-white">
                   {text}
                 </div>
               </div>
@@ -845,10 +947,12 @@ function InterviewPanel(props: {
       <div className="border-t border-stone-100 px-5 py-4">
         <div className="flex items-center gap-3">
           <button
-            aria-label="Record answer"
-            disabled={
-              busy || mic === "transcribing" || !connected || !messages.length
+            aria-label={
+              mic === "recording" ? "Stop recording and send" : "Record answer"
             }
+            aria-pressed={mic === "recording"}
+            data-testid="mic"
+            disabled={!canRecord && mic !== "recording"}
             onClick={() => {
               if (mic === "recording") stop();
               else {
@@ -858,8 +962,8 @@ function InterviewPanel(props: {
             }}
             className={`relative grid h-14 w-14 shrink-0 place-items-center rounded-full text-white shadow-md transition disabled:opacity-40 ${
               mic === "recording"
-                ? "bg-rose-500"
-                : "bg-orange-500 hover:scale-105 hover:bg-orange-600"
+                ? "bg-rose-600"
+                : "bg-orange-600 hover:scale-105 hover:bg-orange-700"
             }`}
           >
             {mic === "recording" && (
@@ -922,9 +1026,14 @@ function InterviewPanel(props: {
             </button>
           )}
         </div>
-        <p className="mt-2 text-xs text-stone-400">
+        <p className="mt-2 text-xs text-stone-500" aria-live="polite">
+          {mic === "recording" ? (
+            <span className="sr-only">Recording. Release to send.</span>
+          ) : mic === "transcribing" ? (
+            <span className="sr-only">Transcribing your answer.</span>
+          ) : null}
           {error ? (
-            <span className="text-rose-600">{error}</span>
+            <span className="text-rose-700">{error}</span>
           ) : (
             <>
               Hold{" "}
@@ -967,7 +1076,7 @@ function StartScreen({
       <ul className="mt-6 w-full space-y-2 text-left text-sm">
         <Check ok>
           Role: <b>{state?.targetRole ?? "…"}</b>, focus{" "}
-          <b>{FOCUS.find((f) => f.id === state?.focus)?.label ?? "…"}</b>
+          <b>{focusLabel(state?.focus)}</b>
         </Check>
         <Check ok={projects > 0}>
           {projects
@@ -1038,7 +1147,7 @@ function GradingProgress({
     now - Date.parse(grading.startedAt) > 120_000;
   return (
     <div className={`${card} p-8`} data-testid="grading">
-      <h2 className="text-lg font-semibold">
+      <h2 className="text-lg font-semibold" aria-live="assertive">
         {grading?.status === "error"
           ? "Grading failed"
           : "Grading your interview…"}
@@ -1053,7 +1162,11 @@ function GradingProgress({
           const done = current > i;
           const active = current === i && grading?.status === "running";
           return (
-            <li key={k} className="flex items-center gap-3 text-sm">
+            <li
+              key={k}
+              className="flex items-center gap-3 text-sm"
+              aria-current={active ? "step" : undefined}
+            >
               <span
                 className={`grid h-6 w-6 place-items-center rounded-full text-xs font-semibold ${
                   done
@@ -1109,7 +1222,9 @@ function ReportPanel({
   const session = sessionId
     ? state.sessions.find((s) => s.id === sessionId)
     : state.sessions[0];
-  const c = session?.scorecard ?? (sessionId ? null : state.lastScorecard);
+  const c =
+    session?.scorecard ??
+    (sessionId ? null : (state.sessions[0]?.scorecard ?? null));
   if (!session || !c)
     return (
       <div className={`${card} p-10 text-center`}>
@@ -1124,7 +1239,9 @@ function ReportPanel({
       </div>
     );
 
-  const weakest = [...(c.questions ?? [])].sort((a, b) => a.score - b.score)[0];
+  const weakest = (c.questions ?? [])
+    .filter((q) => q.graded !== false)
+    .sort((a, b) => a.score - b.score)[0];
 
   return (
     <div className="space-y-5" data-testid="report">
@@ -1134,8 +1251,8 @@ function ReportPanel({
           <div className="min-w-0 flex-1">
             <div className="text-xs font-semibold uppercase tracking-wide text-stone-400">
               {new Date(session.endedAt).toLocaleString()} ·{" "}
-              {FOCUS.find((f) => f.id === session.focus)?.label ?? "Mixed"} ·{" "}
-              {c.questions?.length ?? session.turns} answers
+              {focusLabel(session.focus)} ·{" "}
+              {session.answers ?? c.questions?.length} answers
             </div>
             <p className="mt-1 text-lg font-medium leading-snug">
               {c.headline}
@@ -1278,8 +1395,10 @@ function QuestionRow({
   onPractice: () => void;
 }) {
   const [open, setOpen] = useState(q.verdict !== "strong");
-  const pill =
-    q.verdict === "strong"
+  const ungraded = q.graded === false;
+  const pill = ungraded
+    ? "bg-stone-100 text-stone-600 ring-stone-200"
+    : q.verdict === "strong"
       ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
       : q.verdict === "ok"
         ? "bg-amber-50 text-amber-700 ring-amber-200"
@@ -1300,7 +1419,7 @@ function QuestionRow({
         <span
           className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold ring-1 ${pill}`}
         >
-          {q.score}/10
+          {ungraded ? "not graded" : `${q.score}/10`}
         </span>
       </button>
       {open && (
@@ -1319,7 +1438,7 @@ function QuestionRow({
             </span>
             {q.verdict !== "strong" && (
               <button
-                className="text-xs font-medium text-orange-600 hover:underline"
+                className="text-xs font-medium text-orange-700 hover:underline"
                 onClick={onPractice}
               >
                 Practice this again →
@@ -1335,7 +1454,9 @@ function QuestionRow({
 function ScoreRing({ score }: { score: number }) {
   const r = 42;
   const circ = 2 * Math.PI * r;
-  const color = score >= 7.5 ? "#10b981" : score >= 5 ? "#f59e0b" : "#f43f5e";
+  const color = { strong: "#10b981", ok: "#f59e0b", weak: "#f43f5e" }[
+    scoreTier(score)
+  ];
   return (
     <div className="relative h-28 w-28 shrink-0" data-testid="overall">
       <svg viewBox="0 0 100 100" className="-rotate-90" aria-hidden>
@@ -1443,8 +1564,7 @@ function HistoryPanel({
                   <span className="block truncate text-sm">{s.headline}</span>
                   <span className="text-xs text-stone-400">
                     {new Date(s.endedAt).toLocaleString()} ·{" "}
-                    {FOCUS.find((f) => f.id === s.focus)?.label ?? "Mixed"} ·{" "}
-                    {s.turns} answers
+                    {focusLabel(s.focus)} · {s.answers} answers
                   </span>
                 </span>
                 <span className="text-xs text-orange-600">Open →</span>
@@ -1490,7 +1610,7 @@ function SetupCard({ state, agent, run }: PanelProps) {
       />
       <span className={`${label} mt-4`}>Focus</span>
       <div className="grid grid-cols-2 gap-1.5">
-        {FOCUS.map((f) => (
+        {FOCUS_OPTIONS.map((f) => (
           <button
             key={f.id}
             title={f.hint}
@@ -1507,7 +1627,7 @@ function SetupCard({ state, agent, run }: PanelProps) {
         ))}
       </div>
       <button
-        className="mt-4 text-xs font-medium text-orange-600 hover:underline"
+        className="mt-4 text-xs font-medium text-orange-700 hover:underline"
         onClick={() => setShowJd(!showJd)}
       >
         {showJd
@@ -1555,7 +1675,7 @@ function ProjectsCard({ state, agent, run }: PanelProps) {
   const [loading, setLoading] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const have = new Set(state.projects.map((p) => p.url));
-  const room = 8 - state.projects.length;
+  const room = MAX_PROJECTS - state.projects.length;
 
   const loadRepos = async () => {
     setLoading("Loading repos…");
@@ -1591,7 +1711,7 @@ function ProjectsCard({ state, agent, run }: PanelProps) {
 
   return (
     <Card
-      title={`Your projects (${state.projects.length}/8)`}
+      title={`Your projects (${state.projects.length}/${MAX_PROJECTS})`}
       action={
         <div className="flex rounded-lg bg-stone-100 p-0.5 text-[11px] font-medium">
           {(["github", "paste"] as const).map((m) => (
@@ -1754,7 +1874,7 @@ function ProjectsCard({ state, agent, run }: PanelProps) {
                 )}
                 <button
                   aria-label={`Remove ${p.name}`}
-                  className="text-xs text-stone-400 opacity-0 transition hover:text-rose-500 group-hover:opacity-100"
+                  className="text-xs text-stone-400 opacity-0 transition hover:text-rose-600 focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
                   onClick={() => run(() => agent.stub.removeProject(p.id))}
                 >
                   remove
@@ -1784,7 +1904,7 @@ function DrillCard({
       title="Today's drill"
       action={
         <button
-          className="text-xs font-medium text-orange-600 hover:underline disabled:opacity-40"
+          className="text-xs font-medium text-orange-700 hover:underline disabled:opacity-40"
           disabled={loading}
           onClick={async () => {
             setLoading(true);

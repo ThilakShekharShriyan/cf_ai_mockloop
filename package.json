@@ -44,6 +44,9 @@
     "vite": "^8.1.0",
     "wrangler": "^4.113.0"
   },
+  "engines": {
+    "node": ">=22"
+  },
   "allowScripts": {
     "core-js-pure@3.49.0": true,
     "esbuild@0.28.1": true,
