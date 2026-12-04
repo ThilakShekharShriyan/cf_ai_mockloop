@@ -450,8 +450,11 @@ function ProfileCard({ state, agent, run }: PanelProps) {
   return (
     <div className={card}>
       <h3 className="mb-3 font-semibold">Target</h3>
-      <label className="mb-1 block text-xs text-stone-500">Role</label>
+      <label htmlFor="role" className="mb-1 block text-xs text-stone-500">
+        Role
+      </label>
       <input
+        id="role"
         className={input}
         value={role}
         onChange={(e) => setRole(e.target.value)}
@@ -460,8 +463,11 @@ function ProfileCard({ state, agent, run }: PanelProps) {
           run(() => agent.stub.updateProfile({ targetRole: role }))
         }
       />
-      <label className="mb-1 mt-3 block text-xs text-stone-500">Focus</label>
+      <label htmlFor="focus" className="mb-1 mt-3 block text-xs text-stone-500">
+        Focus
+      </label>
       <select
+        id="focus"
         className={input}
         value={state.focus}
         onChange={(e) =>
