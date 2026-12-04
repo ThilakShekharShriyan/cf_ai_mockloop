@@ -4,7 +4,7 @@ Mockloop runs a **spoken mock interview about your own projects**, grades it, an
 
 I built it because I prepare for interviews in notes, but interviews are spoken. You add your GitHub repos, pick a role and focus, and answer out loud. A Llama 3.3 interviewer asks one question at a time, pushes back on vague answers, and speaks in an ElevenLabs voice. When you end the session, a Cloudflare Workflow grades the transcript, updates your topic scores and builds your next drill.
 
-> **Live demo:** `https://cf-ai-mockloop.<subdomain>.workers.dev` _(link added after deploy)_
+> **Live demo: https://cf-ai-mockloop.thilakshekharshriyan.workers.dev**
 
 ## How it meets the assignment
 
