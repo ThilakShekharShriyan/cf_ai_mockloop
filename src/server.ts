@@ -421,11 +421,13 @@ How to interview:
   }
 
   /**
-   * Add a project from a public GitHub repo URL (its README is fetched) or
-   * from free text. Llama 3.3 condenses it into a short interview brief.
+   * Add a project from a public GitHub repo URL or from free text. Llama 3.3
+   * condenses it into a short interview brief. The browser normally sends
+   * the README along (`readme`), because GitHub rate-limits unauthenticated
+   * API calls from Cloudflare's shared IPs; otherwise the Worker fetches it.
    */
   @callable()
-  async addProject(input: string) {
+  async addProject(input: string, readme?: string) {
     input = input.trim();
     if (!input) throw new Error("Paste a GitHub repo URL or a description.");
     if (this.state.projects.length >= MAX_PROJECTS)
@@ -443,7 +445,10 @@ How to interview:
       name = repoName;
       if (this.state.projects.some((p) => p.url === url))
         throw new Error(`${repoName} is already in your projects.`);
-      source = (await fetchReadme(owner, repoName)).slice(0, 12_000);
+      source = (readme?.trim() || (await fetchReadme(owner, repoName))).slice(
+        0,
+        12_000
+      );
     }
 
     const raw = await runLlama(
@@ -471,15 +476,21 @@ How to interview:
 
   /** Add several repos at once (the GitHub import picker). */
   @callable()
-  async addProjects(inputs: string[]) {
+  async addProjects(items: { url: string; readme?: string }[]) {
+    const inputs = items.slice(0, MAX_PROJECTS);
     const results = await Promise.allSettled(
-      inputs.slice(0, MAX_PROJECTS).map((i) => this.addProject(i))
+      inputs.map((i) => this.addProject(i.url, i.readme))
     );
     return {
       added: results.filter((r) => r.status === "fulfilled").length,
       failed: results.flatMap((r, i) =>
         r.status === "rejected"
-          ? [{ input: inputs[i], error: String(r.reason?.message ?? r.reason) }]
+          ? [
+              {
+                input: inputs[i].url,
+                error: String(r.reason?.message ?? r.reason)
+              }
+            ]
           : []
       )
     };

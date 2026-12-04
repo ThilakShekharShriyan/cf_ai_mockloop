@@ -111,6 +111,67 @@ function reportMarkdown(s: SessionRecord, c: Scorecard) {
   return lines.join("\n");
 }
 
+// GitHub calls run in the browser: unauthenticated API calls from a Worker
+// share Cloudflare's IPs and hit GitHub's rate limit (403) almost at once.
+// The agent's own fetch is the fallback.
+const GH_REPO = /github\.com\/([\w.-]+)\/([\w.-]+)/i;
+
+async function browserRepos(username: string): Promise<GithubRepo[] | null> {
+  const user = username
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\/.*$/, "");
+  if (!/^[\w-]{1,39}$/.test(user)) return null;
+  const res = await fetch(
+    `https://api.github.com/users/${user}/repos?sort=pushed&per_page=100&type=owner`
+  ).catch(() => null);
+  if (!res?.ok) {
+    if (res?.status === 404) throw new Error(`No GitHub user "${user}".`);
+    return null;
+  }
+  const repos = (await res.json()) as {
+    name: string;
+    html_url: string;
+    description: string | null;
+    language: string | null;
+    pushed_at: string;
+    stargazers_count: number;
+    fork: boolean;
+    archived: boolean;
+  }[];
+  return repos
+    .filter((r) => !r.fork && !r.archived)
+    .map((r) => ({
+      name: r.name,
+      url: r.html_url,
+      description: r.description ?? "",
+      language: r.language ?? "",
+      pushedAt: r.pushed_at,
+      stars: r.stargazers_count
+    }));
+}
+
+async function browserReadme(url: string): Promise<string | undefined> {
+  const m = url.match(GH_REPO);
+  if (!m) return undefined;
+  const [, owner, repo] = m;
+  const name = repo.replace(/\.git$/, "");
+  // One API call finds the README whatever its file name is.
+  const res = await fetch(
+    `https://api.github.com/repos/${owner}/${name}/readme`,
+    { headers: { Accept: "application/vnd.github.raw+json" } }
+  ).catch(() => null);
+  if (res?.ok) return res.text();
+  // Only if the API itself is rate limited, try the raw file.
+  if (res?.status === 403 || res?.status === 429) {
+    const raw = await fetch(
+      `https://raw.githubusercontent.com/${owner}/${name}/HEAD/README.md`
+    ).catch(() => null);
+    if (raw?.ok) return raw.text();
+  }
+  return undefined;
+}
+
 // ---------------------------------------------------------------- styles
 
 const card = "rounded-2xl border border-stone-200/80 bg-white shadow-sm";
@@ -1501,7 +1562,10 @@ function ProjectsCard({ state, agent, run }: PanelProps) {
     setNote(null);
     localStorage.setItem("mockloop-gh", username.trim());
     await run(async () => {
-      setRepos(await agent.stub.listGithubRepos(username));
+      setRepos(
+        (await browserRepos(username)) ??
+          (await agent.stub.listGithubRepos(username))
+      );
       setPicked(new Set());
     });
     setLoading(null);
@@ -1511,7 +1575,10 @@ function ProjectsCard({ state, agent, run }: PanelProps) {
     const urls = [...picked];
     setLoading(`Reading ${urls.length} README${urls.length > 1 ? "s" : ""}…`);
     await run(async () => {
-      const r = await agent.stub.addProjects(urls);
+      const items = await Promise.all(
+        urls.map(async (url) => ({ url, readme: await browserReadme(url) }))
+      );
+      const r = await agent.stub.addProjects(items);
       setPicked(new Set());
       setNote(
         r.failed.length
@@ -1628,7 +1695,12 @@ function ProjectsCard({ state, agent, run }: PanelProps) {
             e.preventDefault();
             setLoading("Reading…");
             setNote(null);
-            if (await run(() => agent.stub.addProject(value))) setValue("");
+            if (
+              await run(async () =>
+                agent.stub.addProject(value, await browserReadme(value))
+              )
+            )
+              setValue("");
             setLoading(null);
           }}
         >
