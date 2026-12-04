@@ -51,11 +51,33 @@ export type TopicStat = {
   lastSeen: string;
 };
 
+/** The five skills every session is scored on (0-10 each). */
+export const RUBRIC = [
+  "clarity",
+  "technicalDepth",
+  "structure",
+  "specificity",
+  "ownership"
+] as const;
+export type RubricKey = (typeof RUBRIC)[number];
+
+export type QuestionFeedback = {
+  question: string;
+  answerSummary: string;
+  score: number;
+  verdict: "strong" | "ok" | "weak";
+  feedback: string;
+  topic: string;
+};
+
 export type Scorecard = {
   overall: number;
   headline: string;
+  rubric: Record<RubricKey, number>;
+  questions: QuestionFeedback[];
   strengths: string[];
   improvements: string[];
+  nextSteps: string[];
   topics: { topic: string; score: number; evidence: string }[];
   rewrite: { question: string; betterAnswer: string };
 };
@@ -66,6 +88,17 @@ export type SessionRecord = {
   overall: number;
   headline: string;
   turns: number;
+  focus?: Focus;
+  scorecard?: Scorecard;
+};
+
+export type GithubRepo = {
+  name: string;
+  url: string;
+  description: string;
+  language: string;
+  pushedAt: string;
+  stars: number;
 };
 
 export type InterviewState = {
@@ -80,6 +113,7 @@ export type InterviewState = {
     workflowId: string;
     status: "running" | "done" | "error";
     step: string;
+    startedAt?: string;
     error?: string;
   } | null;
   drill: { createdAt: string; questions: string[] } | null;
@@ -104,7 +138,9 @@ const initialState: InterviewState = {
 type GradeParams = {
   sessionId: string;
   transcript: string;
+  qa: { question: string; answer: string }[];
   targetRole: string;
+  focus: Focus;
   projectNames: string[];
 };
 
@@ -166,6 +202,48 @@ function dedupeStreamingAi(ai: Ai): Ai {
   });
 }
 
+function githubHeaders(): HeadersInit {
+  return {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "cf-ai-mockloop"
+  };
+}
+
+/**
+ * README text for a public repo. raw.githubusercontent.com first (no API
+ * rate limit), then the REST API, which also finds README.rst, docs/, etc.
+ */
+async function fetchReadme(owner: string, repo: string) {
+  for (const file of ["README.md", "readme.md", "Readme.md"]) {
+    const res = await fetch(
+      `https://raw.githubusercontent.com/${owner}/${repo}/HEAD/${file}`,
+      { headers: { "User-Agent": "cf-ai-mockloop" } }
+    );
+    if (res.ok) {
+      const text = await res.text();
+      if (text.trim()) return text;
+    }
+  }
+  const res = await fetch(
+    `https://api.github.com/repos/${owner}/${repo}/readme`,
+    {
+      headers: {
+        ...githubHeaders(),
+        Accept: "application/vnd.github.raw+json"
+      }
+    }
+  );
+  if (res.ok) {
+    const text = await res.text();
+    if (text.trim()) return text;
+  }
+  if (res.status === 404)
+    throw new Error(
+      `${owner}/${repo} has no README (or isn't public). Paste a short description of it instead.`
+    );
+  throw new Error(`Could not read ${owner}/${repo} (GitHub ${res.status}).`);
+}
+
 function today() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -198,16 +276,34 @@ async function runLlama(
   ai: Ai,
   system: string,
   user: string,
-  maxTokens = 1024
+  maxTokens = 1024,
+  schema?: object
 ): Promise<string> {
-  const out = (await ai.run(MODEL, {
-    messages: [
-      { role: "system", content: system },
-      { role: "user", content: user }
-    ],
-    max_tokens: maxTokens,
-    temperature: 0.2
-  })) as { response?: unknown };
+  const out = (await ai
+    .run(MODEL, {
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user }
+      ],
+      max_tokens: maxTokens,
+      temperature: 0.2,
+      // Workers AI JSON mode: constrains Llama 3.3 to the schema.
+      ...(schema && {
+        response_format: { type: "json_schema", json_schema: schema }
+      })
+    })
+    .catch((e: unknown) => {
+      if (!schema) throw e;
+      console.warn("JSON mode failed, retrying without schema:", e);
+      return ai.run(MODEL, {
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user }
+        ],
+        max_tokens: maxTokens,
+        temperature: 0.2
+      });
+    })) as { response?: unknown };
   const r = out?.response;
   return typeof r === "string" ? r : JSON.stringify(r ?? "");
 }
@@ -345,20 +441,9 @@ How to interview:
       const repoName = repo.replace(/\.git$/, "");
       url = `https://github.com/${owner}/${repoName}`;
       name = repoName;
-      const res = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}/readme`,
-        {
-          headers: {
-            Accept: "application/vnd.github.raw+json",
-            "User-Agent": "cf-ai-mockloop"
-          }
-        }
-      );
-      if (!res.ok)
-        throw new Error(
-          `Could not read the README of ${owner}/${repoName} (GitHub ${res.status}). Is the repo public?`
-        );
-      source = (await res.text()).slice(0, 12_000);
+      if (this.state.projects.some((p) => p.url === url))
+        throw new Error(`${repoName} is already in your projects.`);
+      source = (await fetchReadme(owner, repoName)).slice(0, 12_000);
     }
 
     const raw = await runLlama(
@@ -374,11 +459,70 @@ How to interview:
       url,
       summary: String(parsed.summary ?? "").slice(0, 900)
     };
+    // Re-check after the awaits: several adds can run at once.
+    if (this.state.projects.length >= MAX_PROJECTS)
+      throw new Error(`Up to ${MAX_PROJECTS} projects. Remove one first.`);
     this.setState({
       ...this.state,
       projects: [...this.state.projects, project]
     });
     return project;
+  }
+
+  /** Add several repos at once (the GitHub import picker). */
+  @callable()
+  async addProjects(inputs: string[]) {
+    const results = await Promise.allSettled(
+      inputs.slice(0, MAX_PROJECTS).map((i) => this.addProject(i))
+    );
+    return {
+      added: results.filter((r) => r.status === "fulfilled").length,
+      failed: results.flatMap((r, i) =>
+        r.status === "rejected"
+          ? [{ input: inputs[i], error: String(r.reason?.message ?? r.reason) }]
+          : []
+      )
+    };
+  }
+
+  /** Public, non-fork repos of a GitHub user, most recently pushed first. */
+  @callable()
+  async listGithubRepos(username: string): Promise<GithubRepo[]> {
+    const user = username
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, "")
+      .replace(/\/.*$/, "");
+    if (!/^[\w-]{1,39}$/.test(user))
+      throw new Error("Enter a GitHub username.");
+    const res = await fetch(
+      `https://api.github.com/users/${user}/repos?sort=pushed&per_page=100&type=owner`,
+      { headers: githubHeaders() }
+    );
+    if (res.status === 404) throw new Error(`No GitHub user "${user}".`);
+    if (!res.ok)
+      throw new Error(
+        `GitHub said ${res.status}${res.status === 403 ? " (rate limit: paste repo URLs instead)" : ""}.`
+      );
+    const repos = (await res.json()) as {
+      name: string;
+      html_url: string;
+      description: string | null;
+      language: string | null;
+      pushed_at: string;
+      stargazers_count: number;
+      fork: boolean;
+      archived: boolean;
+    }[];
+    return repos
+      .filter((r) => !r.fork && !r.archived)
+      .map((r) => ({
+        name: r.name,
+        url: r.html_url,
+        description: r.description ?? "",
+        language: r.language ?? "",
+        pushedAt: r.pushed_at,
+        stars: r.stargazers_count
+      }));
   }
 
   @callable()
@@ -414,19 +558,62 @@ How to interview:
       .join("\n")
       .slice(-24_000);
 
+    // Pair each interviewer question with the candidate's next reply.
+    const qa: GradeParams["qa"] = [];
+    for (let i = 0; i < turns.length - 1; i++)
+      if (turns[i].role === "assistant" && turns[i + 1].role === "user")
+        qa.push({
+          question: turns[i].text.slice(0, 800),
+          answer: turns[i + 1].text.slice(0, 2500)
+        });
+
     const sessionId = crypto.randomUUID();
     const params: GradeParams = {
       sessionId,
       transcript,
+      qa: qa.slice(-12),
       targetRole: this.state.targetRole,
+      focus: this.state.focus,
       projectNames: this.state.projects.map((p) => p.name)
     };
+    // Kept so a failed or stuck grading run can be retried; the chat itself
+    // is cleared by the browser once this returns.
+    await this.ctx.storage.put("lastGradeParams", params);
+    const workflowId = await this.startGrading(params);
+    return { workflowId, turns: turns.length };
+  }
+
+  private async startGrading(params: GradeParams) {
     const workflowId = await this.runWorkflow("GRADE_WORKFLOW", params);
     this.setState({
       ...this.state,
-      grading: { workflowId, status: "running", step: "queued" }
+      grading: {
+        workflowId,
+        status: "running",
+        step: "queued",
+        startedAt: new Date().toISOString()
+      }
     });
-    return { workflowId, turns: turns.length };
+    return workflowId;
+  }
+
+  /** Re-run grading for the last session (same session id, so it can't be counted twice). */
+  @callable()
+  async retryGrading() {
+    const params = await this.ctx.storage.get<GradeParams>("lastGradeParams");
+    if (!params) throw new Error("Nothing to re-grade.");
+    if (this.state.sessions.some((s) => s.id === params.sessionId)) {
+      this.setState({
+        ...this.state,
+        grading: this.state.grading && {
+          ...this.state.grading,
+          status: "done",
+          step: "done"
+        }
+      });
+      return;
+    }
+    await this.startGrading(params);
   }
 
   /** Read by the Workflow: current topic memory. */
@@ -439,7 +626,8 @@ How to interview:
     sessionId: string,
     card: Scorecard,
     drill: string[],
-    turns: number
+    turns: number,
+    focus?: Focus
   ) {
     // Idempotent: a retried step must not double-count a session.
     if (this.state.sessions.some((s) => s.id === sessionId)) return;
@@ -469,10 +657,12 @@ How to interview:
           endedAt: now,
           overall: card.overall,
           headline: card.headline,
-          turns
+          turns,
+          focus,
+          scorecard: card
         },
         ...this.state.sessions
-      ].slice(0, 30)
+      ].slice(0, 25)
     });
   }
 
@@ -584,65 +774,187 @@ async function globalBudget(env: Env, kind: "tts" | "stt", amount: number) {
 
 // ---------------------------------------------------------------- workflow
 
+const clamp10 = (n: unknown) =>
+  Math.round(Math.max(0, Math.min(10, Number(n) || 0)) * 10) / 10;
+const mean = (xs: number[]) =>
+  xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0;
+
+/** Grade one question/answer pair: a small, reliable JSON-mode call. */
+async function gradeAnswer(
+  ai: Ai,
+  targetRole: string,
+  allowedTopics: string[],
+  p: { question: string; answer: string }
+): Promise<QuestionFeedback> {
+  const raw = await runLlama(
+    ai,
+    `You are a strict but fair interviewer grading ONE answer from a mock interview for a ${targetRole} role.
+Return JSON: {"answerSummary": max 20 words, what the candidate actually said;
+ "score": 0-10 (9-10 exceptional, 7-8 solid, 5-6 vague or incomplete, 0-4 wrong, evasive or "I don't know");
+ "feedback": max 35 words, the single most useful fix, concrete, in second person;
+ "topic": one of ${allowedTopics.join(", ")}}.
+Reward specific numbers, trade-offs, ownership ("I decided…") and clear structure. Penalize vagueness, hedging and dodging the question.`,
+    `QUESTION: ${p.question}\nANSWER: ${p.answer}`,
+    400,
+    {
+      type: "object",
+      properties: {
+        answerSummary: { type: "string" },
+        score: { type: "number" },
+        feedback: { type: "string" },
+        topic: { type: "string" }
+      },
+      required: ["answerSummary", "score", "feedback", "topic"]
+    }
+  );
+  const a = parseJsonObject<Partial<QuestionFeedback>>(raw);
+  if (a.score === undefined || !a.feedback)
+    throw new Error("grader returned an incomplete answer grade");
+  const score = clamp10(a.score);
+  return {
+    question: p.question,
+    answerSummary: String(a.answerSummary || p.answer.slice(0, 140)),
+    score,
+    verdict: score >= 7.5 ? "strong" : score >= 5 ? "ok" : "weak",
+    feedback: String(a.feedback),
+    topic: allowedTopics.includes(String(a.topic))
+      ? String(a.topic)
+      : "communication"
+  };
+}
+
 /**
- * Runs after every session: grade the transcript, update topic memory,
- * build tomorrow's drill. Each step is retried on its own and its result is
- * persisted, so a failure never re-grades or double-counts a session.
+ * Runs after every session:
+ *   1. score each answer      (Llama 3.3, JSON schema)
+ *   2. summarize the session  (Llama 3.3, JSON schema: rubric, strengths, fixes)
+ *   3. plan the next drill    (targets the weakest topics, old and new)
+ *   4. save to agent memory   (idempotent, keyed by session id)
+ * Each step retries on its own and its result is persisted, so a failure in
+ * step 3 never re-grades the answers or double-counts a session.
  */
 export class GradeSessionWorkflow extends AgentWorkflow<
   InterviewAgent,
   GradeParams
 > {
   async run(event: AgentWorkflowEvent<GradeParams>, step: AgentWorkflowStep) {
-    const { sessionId, transcript, targetRole, projectNames } = event.payload;
+    const { sessionId, transcript, qa, targetRole, focus, projectNames } =
+      event.payload;
     const allowed = [...TOPICS, ...projectNames.map((n) => `project:${n}`)];
-
-    await this.reportProgress({ step: "grading answers" });
-    const card = await step.do(
-      "grade transcript",
-      { retries: { limit: 3, delay: "2 seconds", backoff: "exponential" } },
-      async () => {
-        const raw = await runLlama(
-          this.env.AI,
-          `You are a strict but fair interview coach grading a mock interview for a ${targetRole} role.
-Reply with JSON only, no prose, matching:
-{"overall": number 0-10,
- "headline": string (one sentence verdict),
- "strengths": string[] (max 3, specific, quote the candidate),
- "improvements": string[] (max 3, specific and actionable),
- "topics": [{"topic": string, "score": number 0-10, "evidence": string (max 20 words)}],
- "rewrite": {"question": string (the weakest-answered question), "betterAnswer": string (max 90 words, first person, how the candidate should have answered)}}
-"topic" MUST be one of: ${allowed.join(", ")}. Include 2-6 topics that were actually exercised. Always include "communication".`,
-          `TRANSCRIPT:\n${transcript}`,
-          1500
-        );
-        const c = parseJsonObject<Scorecard>(raw);
-        return {
-          overall: Math.max(0, Math.min(10, Number(c.overall) || 0)),
-          headline: String(c.headline ?? ""),
-          strengths: (c.strengths ?? []).map(String).slice(0, 3),
-          improvements: (c.improvements ?? []).map(String).slice(0, 3),
-          topics: (c.topics ?? [])
-            .filter((t) => allowed.includes(t.topic))
-            .map((t) => ({
-              topic: t.topic,
-              score: Number(t.score) || 0,
-              evidence: String(t.evidence ?? "")
-            })),
-          rewrite: {
-            question: String(c.rewrite?.question ?? ""),
-            betterAnswer: String(c.rewrite?.betterAnswer ?? "")
-          }
-        } satisfies Scorecard;
+    const retries = {
+      retries: {
+        limit: 3,
+        delay: "2 seconds" as const,
+        backoff: "exponential" as const
       }
+    };
+
+    // ---- 1. per-answer scores
+    await this.reportProgress({ step: "score" });
+    // One small call per answer, in parallel. A single call that grades
+    // every answer as a JSON array tends to come back with most of the
+    // array missing once there are 4+ answers.
+    const questions = await step.do("score each answer", retries, () =>
+      Promise.all(
+        qa.map((p) => gradeAnswer(this.env.AI, targetRole, allowed, p))
+      )
     );
 
-    await this.reportProgress({ step: "planning your next drill" });
+    // ---- 2. session summary
+    await this.reportProgress({ step: "summarize" });
+    const summary = await step.do("summarize session", retries, async () => {
+      const raw = await runLlama(
+        this.env.AI,
+        `You are an interview coach writing the end-of-session report for a ${targetRole} mock interview (focus: ${focus}).
+You get the transcript and the per-answer grades. Reply with JSON only:
+{"headline": one-sentence verdict,
+ "rubric": {"clarity", "technicalDepth", "structure", "specificity", "ownership"} each 0-10,
+ "strengths": max 3, specific, quote the candidate,
+ "improvements": max 3, specific and actionable,
+ "nextSteps": exactly 3 short concrete actions for the next practice session,
+ "rewrite": {"question": the weakest-answered question, "betterAnswer": max 90 words, first person, a strong answer the candidate could have given using only facts they mentioned}}`,
+        `PER-ANSWER GRADES:\n${questions
+          .map((q, i) => `#${i} [${q.score}/10, ${q.topic}] ${q.feedback}`)
+          .join("\n")}\n\nTRANSCRIPT:\n${transcript.slice(-12_000)}`,
+        1500,
+        {
+          type: "object",
+          properties: {
+            headline: { type: "string" },
+            rubric: {
+              type: "object",
+              properties: Object.fromEntries(
+                RUBRIC.map((k) => [k, { type: "number" }])
+              ),
+              required: [...RUBRIC]
+            },
+            strengths: { type: "array", items: { type: "string" } },
+            improvements: { type: "array", items: { type: "string" } },
+            nextSteps: { type: "array", items: { type: "string" } },
+            rewrite: {
+              type: "object",
+              properties: {
+                question: { type: "string" },
+                betterAnswer: { type: "string" }
+              },
+              required: ["question", "betterAnswer"]
+            }
+          },
+          required: [
+            "headline",
+            "rubric",
+            "strengths",
+            "improvements",
+            "nextSteps",
+            "rewrite"
+          ]
+        }
+      );
+      const c = parseJsonObject<Partial<Scorecard>>(raw);
+      return {
+        headline: String(c.headline ?? ""),
+        rubric: Object.fromEntries(
+          RUBRIC.map((k) => [k, clamp10(c.rubric?.[k])])
+        ) as Record<RubricKey, number>,
+        strengths: (c.strengths ?? []).map(String).slice(0, 3),
+        improvements: (c.improvements ?? []).map(String).slice(0, 3),
+        nextSteps: (c.nextSteps ?? []).map(String).slice(0, 3),
+        rewrite: {
+          question: String(c.rewrite?.question ?? ""),
+          betterAnswer: String(c.rewrite?.betterAnswer ?? "")
+        }
+      };
+    });
+
+    // Overall and topic scores are computed, not generated: stable and explainable.
+    const overall = clamp10(
+      0.6 * mean(questions.map((q) => q.score)) +
+        0.4 * mean(RUBRIC.map((k) => summary.rubric[k]))
+    );
+    const byTopic = new Map<string, QuestionFeedback[]>();
+    for (const q of questions)
+      byTopic.set(q.topic, [...(byTopic.get(q.topic) ?? []), q]);
+    const topics: Scorecard["topics"] = [...byTopic].map(([topic, qs]) => {
+      const worst = qs.reduce((a, b) => (b.score < a.score ? b : a));
+      return {
+        topic,
+        score: clamp10(mean(qs.map((q) => q.score))),
+        evidence: worst.feedback
+      };
+    });
+    if (!byTopic.has("communication"))
+      topics.push({
+        topic: "communication",
+        score: clamp10((summary.rubric.clarity + summary.rubric.structure) / 2),
+        evidence: "From the clarity and structure rubric scores."
+      });
+    const card: Scorecard = { overall, ...summary, questions, topics };
+
+    // ---- 3. next drill
+    await this.reportProgress({ step: "drill" });
     const drill = await step.do(
-      "build next drill",
+      "plan next drill",
       { retries: { limit: 2, delay: "2 seconds" } },
       async () => {
-        // Merge this session's scores over stored memory to pick targets.
         const stored = await this.agent.getTopics();
         const merged = { ...stored };
         for (const t of card.topics)
@@ -656,15 +968,15 @@ Reply with JSON only, no prose, matching:
       }
     );
 
-    await this.reportProgress({ step: "saving to memory" });
+    // ---- 4. save
+    await this.reportProgress({ step: "save" });
     await step.do("save to agent memory", async () => {
-      const turns = transcript.split("\n").length;
-      await this.agent.applyScorecard(sessionId, card, drill, turns);
+      await this.agent.applyScorecard(sessionId, card, drill, qa.length, focus);
       return true;
     });
 
-    await step.reportComplete({ overall: card.overall });
-    return { overall: card.overall };
+    await step.reportComplete({ overall });
+    return { overall };
   }
 }
 
