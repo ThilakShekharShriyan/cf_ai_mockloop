@@ -227,7 +227,8 @@ export default function App() {
       clearHistory();
     });
 
-  const userAnswers = messages.filter((m) => m.role === "user").length;
+  // The first user turn is the "I'm ready" kickoff, not an answer.
+  const userAnswers = messages.filter((m) => m.role === "user").length - 1;
 
   return (
     <div className="min-h-full bg-stone-50 text-stone-900">

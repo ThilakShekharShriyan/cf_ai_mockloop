@@ -86,7 +86,7 @@ npm run deploy
 - **Stable memory.** The grader may only tag answers with a fixed list of topics (plus `project:<name>`). Scores are a moving average (`0.6·old + 0.4·new`), so one bad answer doesn't wipe out your progress.
 - **Idempotent workflow writes.** `applyScorecard` is keyed by session id, so a retried step can't count a session twice.
 - **Voice-first prompting.** Replies are capped at about 70 words, with no markdown and one question per turn, because they're spoken aloud.
-- **Public-demo safety.** ElevenLabs TTS is capped per user per day (20k characters) and per request (600 characters). Past the cap it falls back to the browser's voice.
+- **Public-demo safety.** ElevenLabs is capped per request (600 characters of TTS, about 4 minutes of audio for STT), per user per day (20k TTS characters), and **site-wide** per day (100k TTS characters and 400 STT requests). The site-wide counter lives in a single Durable Object, so it holds even if someone fakes user ids. Past any cap the app switches to Whisper on Workers AI and the browser's voice, so the demo keeps working.
 
 ## Built with
 

@@ -13,7 +13,13 @@ import { convertToModelMessages, streamText, type UIMessage } from "ai";
 // Llama 3.3 70B on Workers AI: the interviewer, the grader and the summarizer.
 const MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const STT_FALLBACK_MODEL = "@cf/openai/whisper-large-v3-turbo";
+// ElevenLabs spend caps. Per user (soft), and site-wide (hard): the user id
+// comes from the browser, so only the global cap actually protects credits.
+// Past a cap, voice falls back to Whisper (STT) and the browser voice (TTS).
 const TTS_DAILY_CHAR_CAP = 20_000;
+const GLOBAL_TTS_DAILY_CHARS = 100_000;
+const GLOBAL_STT_DAILY_REQUESTS = 400;
+const BUDGET_AGENT = "__global-voice-budget__";
 const MAX_PROJECTS = 8;
 
 // A fixed topic list keeps memory stable from one session to the next:
@@ -396,7 +402,8 @@ How to interview:
     const turns = this.messages
       .map((m) => ({ role: m.role, text: messageText(m) }))
       .filter((t) => t.text && t.role !== "system");
-    const answers = turns.filter((t) => t.role === "user").length;
+    // The first user turn is the "I'm ready" kickoff, not an answer.
+    const answers = turns.filter((t) => t.role === "user").length - 1;
     if (answers < 2)
       throw new Error("Answer at least a couple of questions before grading.");
 
@@ -553,6 +560,26 @@ How to interview:
     this.setState({ ...this.state, tts: { day, chars: used + chars } });
     return true;
   }
+
+  /**
+   * Site-wide daily ElevenLabs budget. Only called on the single
+   * BUDGET_AGENT instance; a Durable Object runs one request at a time, so
+   * the read-then-write below can't race.
+   */
+  async consumeGlobalBudget(kind: "tts" | "stt", amount: number) {
+    const key = `budget:${today()}:${kind}`;
+    const cap =
+      kind === "tts" ? GLOBAL_TTS_DAILY_CHARS : GLOBAL_STT_DAILY_REQUESTS;
+    const used = (await this.ctx.storage.get<number>(key)) ?? 0;
+    if (used + amount > cap) return false;
+    await this.ctx.storage.put(key, used + amount);
+    return true;
+  }
+}
+
+async function globalBudget(env: Env, kind: "tts" | "stt", amount: number) {
+  const budget = await getAgentByName(env.InterviewAgent, BUDGET_AGENT);
+  return budget.consumeGlobalBudget(kind, amount);
 }
 
 // ---------------------------------------------------------------- workflow
@@ -651,11 +678,11 @@ function json(data: unknown, status = 200) {
 async function handleStt(request: Request, env: Env) {
   const audio = await request.arrayBuffer();
   if (audio.byteLength < 1000) return json({ text: "" });
-  if (audio.byteLength > 10 * 1024 * 1024)
-    return json({ error: "audio too long" }, 413);
+  if (audio.byteLength > 4 * 1024 * 1024)
+    return json({ error: "answer too long (max ~4 minutes)" }, 413);
   const contentType = request.headers.get("content-type") || "audio/webm";
 
-  if (env.ELEVENLABS_API_KEY) {
+  if (env.ELEVENLABS_API_KEY && (await globalBudget(env, "stt", 1))) {
     const form = new FormData();
     form.append("model_id", env.ELEVENLABS_STT_MODEL || "scribe_v1");
     form.append(
@@ -701,7 +728,10 @@ async function handleTts(request: Request, env: Env) {
   if (!clean || !user) return json({ error: "text and user required" }, 400);
 
   const agent = await getAgentByName(env.InterviewAgent, user);
-  if (!(await agent.consumeTts(clean.length)))
+  if (
+    !(await agent.consumeTts(clean.length)) ||
+    !(await globalBudget(env, "tts", clean.length))
+  )
     return json({ error: "daily voice budget used", fallback: true }, 429);
 
   const voice = env.ELEVENLABS_VOICE_ID || "JBFqnCBsd6RMkjVDRZzb";
