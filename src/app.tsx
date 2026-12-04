@@ -206,10 +206,11 @@ export default function App() {
   }, [mic, start, stop, cancel]);
 
   const endRef = useRef<HTMLDivElement>(null);
-  useEffect(
-    () => endRef.current?.scrollIntoView({ behavior: "smooth" }),
-    [messages]
-  );
+  useEffect(() => {
+    // Braces matter: newer Chrome returns a Promise from scrollIntoView, and
+    // React would try to call a returned value as the effect's cleanup.
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
 
   const run = async (fn: () => Promise<unknown>) => {
     setNotice(null);
@@ -445,8 +446,12 @@ function ProfileCard({ state, agent, run }: PanelProps) {
   const [role, setRole] = useState(state.targetRole);
   const [jd, setJd] = useState(state.jobDescription);
   const [showJd, setShowJd] = useState(false);
-  useEffect(() => setRole(state.targetRole), [state.targetRole]);
-  useEffect(() => setJd(state.jobDescription), [state.jobDescription]);
+  useEffect(() => {
+    setRole(state.targetRole);
+  }, [state.targetRole]);
+  useEffect(() => {
+    setJd(state.jobDescription);
+  }, [state.jobDescription]);
 
   return (
     <div className={card}>
